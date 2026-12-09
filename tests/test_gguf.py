@@ -1,5 +1,6 @@
 import math
 from pathlib import Path
+from typing import Any
 
 import pytest
 from helpers import (
@@ -47,7 +48,7 @@ def test_single_file(tmp_path: Path) -> None:
         estimate(str(tmp_path), dtype="float16")
 
 
-def test_listing_uses_file_sizes_and_per_file_metadata(tmp_path: Path) -> None:
+def test_listing_uses_per_file_metadata(tmp_path: Path) -> None:
     for quant in ("Q4_K_M", "Q8_0"):
         write_gguf(str(tmp_path / f"model-{quant}.gguf"), {**ARCH, **TOKENIZER}, TENSORS)
     write_gguf(str(tmp_path / "deep-Q4_K_M.gguf"), {**ARCH, "llama.block_count": 5, **TOKENIZER}, TENSORS)
@@ -67,7 +68,7 @@ def test_listing_uses_file_sizes_and_per_file_metadata(tmp_path: Path) -> None:
         "model-Q8_0.gguf",
     ]
     single = estimate(str(tmp_path), file="model-Q4_K_M.gguf")
-    assert abs(files["model-Q4_K_M.gguf"].weights.bytes - single.weights.bytes) < 1024
+    assert files["model-Q4_K_M.gguf"].weights == single.weights
     assert (
         some(files["deep-Q4_K_M.gguf"].kv_cache).bytes
         == 5 / 4 * some(files["model-Q4_K_M.gguf"].kv_cache).bytes
@@ -145,7 +146,7 @@ def test_invalid_files(tmp_path: Path) -> None:
         run(str(tmp_path), file="ok-Q4_0.gguf", kv_cache_dtype="bfloat16")
 
 
-def test_listing_stops_at_large_embedded_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_listing_reads_large_embedded_metadata_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     embedded = {"general.architecture": "audio", "audio.embedded_files.data": list(range(1 << 20)), **ARCH}
     for quant in ("F16", "Q8_0"):
         write_gguf(str(tmp_path / f"audio-{quant}.gguf"), embedded, TENSORS)
@@ -161,8 +162,46 @@ def test_listing_stops_at_large_embedded_metadata(tmp_path: Path, monkeypatch: p
 
     assert isinstance(result, Listing)
     assert len(result.files) == 2
-    assert all(f.kv_cache is None for f in result.files)
-    assert sum(reads) < 8 << 20
+    assert all(f.kv_cache for f in result.files)
+    assert sum(reads) < 1.5 * (tmp_path / "audio-F16.gguf").stat().st_size
+
+
+def test_listing_places_each_variant_and_reads_the_shared_tokenizer_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_gguf, "PREFIX_READ", 4096)
+    monkeypatch.setattr(_gguf, "FIRST_READ", 16384)
+
+    def vocab(prefix: str, size: int) -> dict[str, Any]:
+        return {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": [f"{prefix}{i}" for i in range(size)]}
+
+    def tensors(kind: int) -> list[tuple[str, int, list[int]]]:
+        shapes = {
+            "token_embd.weight": [256, 1000],
+            "output.weight": [256, 1000],
+            "blk.0.attn_q.weight": [256, 256],
+        }
+        return [(name, kind, shape) for name, shape in shapes.items()]
+
+    write_gguf(str(tmp_path / "m-BF16.gguf"), {**ARCH, **vocab("t", 20000)}, tensors(30))
+    write_gguf(str(tmp_path / "m-Q4_0.gguf"), {**ARCH, "general.name": "m", **vocab("t", 20000)}, tensors(2))
+    write_gguf(str(tmp_path / "m-Q8_0.gguf"), {**ARCH, **vocab("u", 20001)}, tensors(8))
+    reads: dict[str, int] = {}
+    read = LocalSource.read
+
+    async def counting(self: LocalSource, path: str, start: int, end: int) -> bytes:
+        reads[path] = reads.get(path, 0) + end - start
+        return await read(self, path, start, end)
+
+    monkeypatch.setattr(LocalSource, "read", counting)
+    files = {some(f.file): f for f in listing(str(tmp_path)).files}
+    skipped = reads["m-Q4_0.gguf"]
+
+    assert sorted(files) == ["m-BF16.gguf", "m-Q4_0.gguf", "m-Q8_0.gguf"]
+    for name, listed in files.items():
+        single = estimate(str(tmp_path), file=name)
+        assert listed.weights == single.weights and listed.offloaded == single.offloaded
+    assert skipped < 64 << 10
 
 
 def test_listing_warns_that_the_gpu_fit_needs_a_file(tmp_path: Path) -> None:

@@ -13,6 +13,9 @@ FIRST_READ = 1 << 20
 PREFIX_READ = 1 << 17
 MAX_READ = 256 << 20
 LISTING_READ = 16 << 20
+# KV pairs above this size (tokenizer vocabularies, embedded files) are read once per repo in listings
+_HEAVY = 64 << 10
+_EDGE = 4 << 10
 SHARD = re.compile(r"-(\d+)-of-(\d+)\.gguf$")
 # Files llama.cpp never loads as the model (`gguf_filename_is_model` in `common/download.cpp`)
 _SIDECARS = ("imatrix", "mmproj", "mtp-", "dflash-", "eagle3-", "dspark-")
@@ -133,29 +136,50 @@ class Placement:
     skipped: int = 0
 
 
-def _metadata(buf: bytes, prefix: bool = False, partial: bool = False) -> tuple[dict[str, Any], int, int, bool]:
+def _metadata(buf: bytes) -> tuple[dict[str, Any], int, int]:
     if buf[:4] != b"GGUF":
         raise RuntimeError("not a valid GGUF file (magic number mismatch)")
     _, tensor_count, kv_count = _unpack("<IQQ", buf, 4)
     offset, metadata = 24, dict[str, Any]()
+    for _ in range(kv_count):
+        key, offset = _value(buf, offset, 8, True)
+        (kind,) = _unpack("<I", buf, offset)
+        value, offset = _value(buf, offset + 4, kind, not key.startswith("tokenizer."))
+        metadata[key] = value
+    return metadata, offset, tensor_count
+
+
+def _kvs(buf: bytes) -> list[tuple[str, int, int]]:
+    """`(key, start, end)` of the KV pairs `buf` holds, the last one with `end=-1` if `buf` cuts its value."""
+    _, _, kv_count = _unpack("<IQQ", buf, 4)
+    offset, kvs = 24, []
     try:
         for _ in range(kv_count):
             start = offset
             key, offset = _value(buf, offset, 8, True)
-            if prefix and key.startswith("tokenizer."):
-                return metadata, offset, tensor_count, True
+            kvs.append((key, start, -1))
             (kind,) = _unpack("<I", buf, offset)
-            value, offset = _value(buf, offset + 4, kind, not key.startswith("tokenizer."))
-            metadata[key] = value
+            offset = _value(buf, offset + 4, kind, False)[1]
+            kvs[-1] = (key, start, offset)
     except _Truncated:
-        if not partial:
-            raise
-        return metadata, start, tensor_count, False
-    return metadata, offset, tensor_count, False
+        pass
+    return kvs
+
+
+def _shared(buf: bytes) -> tuple[str, bytes] | None:
+    """The first key and the bytes of the run of heavy KV pairs, which the variants of a repo have in common."""
+    kvs = _kvs(buf)
+    heavy = [i for i, (_, start, end) in enumerate(kvs) if end - start > _HEAVY]
+    if not heavy:
+        return None
+    run = kvs[heavy[0] : heavy[-1] + 1]
+    if any(end - start <= _HEAVY and not key.startswith("tokenizer.") for key, start, end in run):
+        return None
+    return run[0][0], buf[run[0][1] : run[-1][2]]
 
 
 def parse_header(buf: bytes, file_size: int) -> Header:
-    metadata, offset, tensor_count, _ = _metadata(buf)
+    metadata, offset, tensor_count = _metadata(buf)
     infos = []
     for _ in range(tensor_count):
         tensor, offset = _value(buf, offset, 8, True)
@@ -170,12 +194,15 @@ def parse_header(buf: bytes, file_size: int) -> Header:
     data_start = -(-offset // alignment) * alignment
     infos.sort()
     ends = [t[0] for t in infos[1:]] + [file_size - data_start]
-    tensors = [
-        (tensor, TYPES[kind][0], params, -(-params // TYPES[kind][1]) * TYPES[kind][2])
-        if kind in TYPES
-        else (tensor, f"TYPE_{kind}", params, end - start)
-        for (start, kind, params, tensor), end in zip(infos, ends)
-    ]
+    tensors = []
+    for (start, kind, params, tensor), end in zip(infos, ends):
+        if kind in TYPES:
+            dtype, nbytes = TYPES[kind][0], -(-params // TYPES[kind][1]) * TYPES[kind][2]
+        else:
+            dtype, nbytes = f"TYPE_{kind}", end - start
+        if not 0 <= nbytes <= end - start:
+            raise ValueError(f"tensor `{tensor}` is out of the file bounds")
+        tensors.append((tensor, dtype, params, nbytes))
     return Header(metadata, tensors, data_start)
 
 
@@ -205,53 +232,85 @@ def place(headers: list[Header], cpu_moe: bool = False, n_cpu_moe: int = 0) -> P
     return placement
 
 
-async def read_header(source: Any, path: str) -> Header:
+async def _read_full(source: Any, path: str) -> tuple[Header, bytes]:
     size, buf = source.files[path], b""
     end = min(FIRST_READ, size)
     while True:
         buf += await source.read(path, len(buf), end)
         try:
-            return parse_header(buf, size)
+            return parse_header(buf, size), buf
         except _Truncated:
             if end >= min(MAX_READ, size):
                 raise RuntimeError(f"`{path}` has a metadata section larger than {MAX_READ >> 20} MiB.")
             end = min(end * 2, MAX_READ, size)
-        except (struct.error, UnicodeDecodeError, KeyError) as e:
+        except (struct.error, ValueError, KeyError) as e:
             raise RuntimeError(f"`{path}` is not a valid GGUF file ({e}).") from e
 
 
-def _complete(metadata: dict[str, Any]) -> bool:
-    arch = metadata.get("general.architecture")
-    keys = ["block_count", "context_length", "embedding_length", "attention.head_count"]
-    if any(k.startswith(f"{arch}.ssm.") for k in metadata) or f"{arch}.full_attention_interval" in metadata:
-        keys += ["ssm.conv_kernel", "ssm.state_size", "ssm.inner_size", "ssm.group_count"]
-    return all(f"{arch}.{k}" in metadata for k in keys)
+async def read_header(source: Any, path: str) -> Header:
+    return (await _read_full(source, path))[0]
 
 
-async def read_metadata(source: Any, path: str) -> tuple[dict[str, Any], bool]:
-    size, buf = source.files[path], b""
-    end, prefix = min(PREFIX_READ, size), True
+async def _read_like(source: Any, path: str, shared: tuple[str, bytes]) -> Header | None:
+    """The header of `path`, assuming its heavy KV pairs are `shared`: only the bytes around them are read."""
+    key, data = shared
+    size, buf, start = source.files[path], b"", None
+    end = min(PREFIX_READ, size)
+    while start is None:
+        if len(buf) >= min(LISTING_READ, size):
+            return None
+        buf += await source.read(path, len(buf), end)
+        if len(buf) < 24 or buf[:4] != b"GGUF":
+            return None
+        start = next((s for k, s, _ in _kvs(buf) if k == key), None)
+        end = min(end * 2, LISTING_READ, size)
+    resume = start + len(data)
+    if resume > size or buf[start : start + _EDGE] != data[: len(buf[start : start + _EDGE])]:
+        return None
+    tail = await source.read(path, resume - _EDGE, min(resume + FIRST_READ, size))
+    if tail[:_EDGE] != data[-_EDGE:]:
+        return None
+    tail = tail[_EDGE:]
     while True:
-        if len(buf) < end:
-            buf += await source.read(path, len(buf), end)
         try:
-            metadata, _, _, tokenizer = _metadata(buf, prefix)
-            if not prefix or not tokenizer or _complete(metadata):
-                return metadata, tokenizer or not prefix
-            prefix = False
-            continue
+            return parse_header(buf[:start] + data + tail, size)
         except _Truncated:
-            metadata, offset, _, _ = _metadata(buf, prefix, partial=True)
-            try:
-                key = _value(buf, offset, 8, True)[0]
-            except _Truncated:
-                key = "tokenizer."
-            tokenizer = key.startswith("tokenizer.")
-            if end >= min(LISTING_READ, size) or (not tokenizer and len(buf) - offset > PREFIX_READ):
-                return metadata, tokenizer
-        except (struct.error, UnicodeDecodeError, KeyError) as e:
-            raise RuntimeError(f"`{path}` is not a valid GGUF file ({e}).") from e
-        end = min(max(end * 2, FIRST_READ), LISTING_READ, size)
+            if resume + len(tail) >= min(start + MAX_READ, size):
+                return None
+            tail += await source.read(
+                path, resume + len(tail), min(resume + max(2 * len(tail), FIRST_READ), size)
+            )
+
+
+async def _read_group_like(source: Any, paths: list[str], shared: tuple[str, bytes] | None) -> Placement:
+    async def first() -> Header:
+        try:
+            header = await _read_like(source, paths[0], shared) if shared else None
+        except (struct.error, ValueError, KeyError):
+            header = None
+        return header or await read_header(source, paths[0])
+
+    return place(await gather(first(), *(read_header(source, p) for p in paths[1:])))
+
+
+async def read_groups(source: Any, groups: list[list[str]]) -> list[Placement | BaseException]:
+    """Placements of the variants of a repo: the heavy KV pairs they share are read from the first valid one only."""
+    results: list[Placement | BaseException] = []
+    for index, paths in enumerate(groups):
+        try:
+            (header, buf), *rest = await gather(
+                _read_full(source, paths[0]), *(read_header(source, p) for p in paths[1:])
+            )
+        except Exception as e:
+            results.append(e)
+            continue
+        results.append(place([header, *rest]))
+        shared = _shared(buf)
+        results += await gather(
+            *(_read_group_like(source, p, shared) for p in groups[index + 1 :]), return_exceptions=True
+        )
+        break
+    return results
 
 
 def gguf_paths(files: dict[str, int]) -> list[str]:

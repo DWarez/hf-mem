@@ -136,6 +136,7 @@ class Listing:
                     "recommended_gpu_memory": f.recommended_gpu_memory,
                     "gpu_memory_utilization": f.gpu_memory_utilization,
                     "weights": {"bytes": f.weights.bytes, "params": f.weights.params or None},
+                    "offloaded": f.offloaded.to_dict() if f.offloaded else None,
                     "kv_cache": f.kv_cache.to_dict() if f.kv_cache else None,
                     "overhead": f.overhead.to_dict() if f.overhead else None,
                 }
@@ -343,26 +344,25 @@ async def _estimate_gguf(
     names = list(groups)
     projectors = {name: None if language_model_only else _gguf.mmproj(source.files, name) for name in names}
     unique = sorted({p for p in projectors.values() if p})
-    first, *results = await gather(
-        _gguf.read_header(source, groups[names[0]][0]),
-        *(_gguf.read_metadata(source, groups[name][0]) for name in names),
-        *(_gguf.read_metadata(source, p) for p in unique),
-        return_exceptions=True,
+    results, loaded = await gather(
+        _gguf.read_groups(source, [groups[name] for name in names]),
+        gather(*(_gguf.read_group(source, [p]) for p in unique), return_exceptions=True),
     )
-    results, loaded = results[: len(names)], results[len(names) :]
-    projected = {p: r[0] for p, r in zip(unique, loaded) if isinstance(r, tuple)}
+    projected = {p: r for p, r in zip(unique, loaded) if isinstance(r, _gguf.Placement)}
     files = []
     for name, result in zip(names, results):
         if isinstance(result, HubError):
             raise result
-        if isinstance(result, Exception):
+        if isinstance(result, BaseException):
             warnings.append(f"Skipping `{name}`: {result}")
             continue
-        assert isinstance(result, tuple)
-        metadata, tokenizer = result
-        header_size = first.data_start if tokenizer and isinstance(first, _gguf.Header) else 0
-        paths = groups[name]
-        kv = _gguf_kv(metadata, max_model_len, batch_size, kv_dtype, full_sliding_window_cache)
+        projector = projectors[name]
+        weights = Weights().merge(result.weights)
+        if projector in projected:
+            weights.merge(projected[projector].weights)
+        elif projector:
+            weights.merge(Weights(bytes=source.files[projector]))
+        kv = _gguf_kv(result.metadata, max_model_len, batch_size, kv_dtype, full_sliding_window_cache)
         files.append(
             Estimate(
                 model=source.name,
@@ -372,19 +372,16 @@ async def _estimate_gguf(
                 file=name,
                 language_model_only=language_model_only,
                 gpu_memory_utilization=utilization,
-                weights=Weights(
-                    bytes=sum(source.files[p] for p in paths)
-                    - header_size
-                    + (source.files[projector] if (projector := projectors[name]) else 0)
-                ),
+                weights=weights,
+                offloaded=result.offloaded if result.offloaded.bytes else None,
                 kv_cache=kv[0] if kv else None,
             )
         )
         if kv:
             files[-1].overhead = _overhead.llama_cpp(
-                projected.get(projector) if projector else None,
+                projected[projector].metadata if projector in projected else None,
                 gpu_memory,
-                metadata,
+                result.metadata,
                 kv[0].max_model_len,
                 files[-1].weights.bytes + kv[0].bytes,
                 utilization,
